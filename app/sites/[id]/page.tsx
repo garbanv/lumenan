@@ -6,6 +6,7 @@ import { getSiteForUser } from '@/lib/sites';
 import { getStats } from '@/lib/stats';
 import { resolveRange } from '@/lib/ranges';
 import { filtersKey, hasFilters, parseFilters, type Filters } from '@/lib/filters';
+import { parseDay } from '@/lib/day';
 import { RangePicker } from './range-picker';
 import { FilterBar } from './filter-bar';
 import { RealtimeBadge } from './realtime-badge';
@@ -40,27 +41,29 @@ export default async function SiteDashboardPage(
     },
   });
 
+  const day = parseDay(typeof searchParams.day === 'string' ? searchParams.day : undefined);
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
           <p className="text-sm text-muted-foreground">
-            {spec.label}
-            {spec.interval === 'hour' ? ' · hourly' : ' · daily'}
+            {day ? 'Selected day' : spec.label}
+            {day || spec.interval === 'hour' ? ' · hourly' : ' · daily'}
           </p>
           <RealtimeBadge endpoint={`/api/stats/realtime?siteId=${encodeURIComponent(site.id)}`} />
         </div>
-        <RangePicker />
+        <RangePicker daySelected={day !== null} />
       </div>
 
-      <FilterBar />
+      <FilterBar day={day?.toISOString()} />
 
       {/*
-        Keyed on the range so switching ranges re-suspends into the skeleton
+        Keyed on the range and day so switching ranges re-suspends into the skeleton
         rather than showing numbers from the previous selection.
       */}
-      <Suspense key={`${spec.key}|${filtersKey(filters)}`} fallback={<DashboardSkeleton />}>
-        <StatsSection siteId={site.id} range={range} filters={filters} />
+      <Suspense key={`${spec.key}|${day?.toISOString() ?? ''}|${filtersKey(filters)}`} fallback={<DashboardSkeleton />}>
+        <StatsSection siteId={site.id} range={range} filters={filters} day={day} />
       </Suspense>
     </div>
   );
@@ -70,19 +73,22 @@ async function StatsSection({
   siteId,
   range,
   filters,
+  day,
 }: {
   siteId: string;
   range?: string;
   filters: Filters;
+  day: Date | null;
 }) {
   const spec = resolveRange(range);
-  const stats = await getStats(siteId, spec, filters);
+  const stats = await getStats(siteId, spec, filters, day);
 
   return (
     <Dashboard
       stats={stats}
       installHref={`/sites/${encodeURIComponent(siteId)}/code`}
-      filtered={hasFilters(filters)}
+      filtered={hasFilters(filters) || day !== null}
+      daysClickable
       goalsHref={`/sites/${encodeURIComponent(siteId)}/settings#goals`}
     />
   );

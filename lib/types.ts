@@ -219,6 +219,8 @@ export interface BreakdownRow {
  */
 export interface StatsResponse {
   range: RangeKey;
+  /** Start of the selected 24-hour window when one day is shown, else null. */
+  day: string | null;
   /** Bucket size the API chose for this range. */
   interval: 'hour' | 'day';
   summary: StatsSummary;
