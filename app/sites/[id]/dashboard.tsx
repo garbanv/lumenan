@@ -9,7 +9,7 @@ import { CountryLabel, PathLabel } from '@/components/path-label';
 import { MiniStat, StatCard } from '@/components/stat-card';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { percentChange } from '@/lib/client-metrics';
-import { formatExact, formatNumber, formatPercent, formatRelative } from '@/lib/utils';
+import { formatDateTime, formatExact, formatNumber, formatPercent, formatRelative } from '@/lib/utils';
 import { RANGES } from '@/lib/ranges';
 import type { GoalResult, StatsResponse } from '@/lib/types';
 import type { BreakdownRow } from '@/lib/types';
@@ -27,6 +27,8 @@ interface DashboardProps {
    * visits with their timestamps.
    */
   readOnly?: boolean;
+  /** Let a click on the daily chart open that day. Off for public share links. */
+  daysClickable?: boolean;
   /** Where goals are managed; the empty Goals card links here. Omitted when read-only. */
   goalsHref?: string;
 }
@@ -36,6 +38,7 @@ export function Dashboard({
   installHref,
   filtered = false,
   readOnly = false,
+  daysClickable = false,
   goalsHref,
 }: DashboardProps) {
   const searchParams = useSearchParams();
@@ -47,7 +50,13 @@ export function Dashboard({
     params.set(key, row.label);
     return `?${params.toString()}`;
   };
-  const rangeLabel = RANGES[stats.range].label.toLowerCase();
+  /** Link that narrows the dashboard to the 24 hours behind one chart point. */
+  const dayHref = (bucket: string) => {
+    const params = new URLSearchParams(searchParams.toString());
+    params.set('day', bucket);
+    return `?${params.toString()}`;
+  };
+  const rangeLabel = stats.day ? 'this 24-hour window' : RANGES[stats.range].label.toLowerCase();
 
   const hasAnyData = summary.pageviews > 0 || summary.events > 0;
   if (!hasAnyData) {
@@ -112,6 +121,7 @@ export function Dashboard({
             // At hourly resolution a visitor line is dominated by the same
             // person refreshing, so only the daily view shows it.
             showVisitors={stats.interval === 'day'}
+            hrefFor={daysClickable && stats.interval === 'day' ? dayHref : undefined}
           />
         </CardContent>
       </Card>
@@ -275,10 +285,12 @@ export function Dashboard({
         <Card>
           <CardHeader>
             <CardTitle>Recent activity</CardTitle>
-            <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-success" aria-hidden="true" />
-              live
-            </span>
+            {!stats.day && (
+              <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-success" aria-hidden="true" />
+                live
+              </span>
+            )}
           </CardHeader>
           <CardContent>
             {stats.recent.length === 0 ? (
@@ -312,7 +324,7 @@ export function Dashboard({
                       </span>
                     </span>
                     <span className="shrink-0 text-2xs text-muted-foreground">
-                      {formatRelative(event.createdAt)}
+                      {stats.day ? formatDateTime(event.createdAt) : formatRelative(event.createdAt)}
                     </span>
                   </li>
                 ))}

@@ -1,6 +1,7 @@
 import { query } from './db';
 import { TtlCache } from './ttl-cache.mjs';
 import { buildFilterClause, filtersKey, type Filters } from './filters';
+import { DAY_HOURS, dayEnd } from './day';
 import { goalResultsSql } from './goals.mjs';
 import { RANGES, resolveRange, type RangeSpec } from './ranges';
 import type {
@@ -16,8 +17,21 @@ export type { RangeSpec } from './ranges';
 
 // Interval strings are chosen from this map and interpolated, never taken from
 // user input, so no untrusted value reaches the SQL text.
-function intervalFor(spec: RangeSpec, multiplier = 1): string {
-  return `${spec.hours * multiplier} hours`;
+function intervalFor(hours: number, multiplier = 1): string {
+  return `${hours * multiplier} hours`;
+}
+
+/**
+ * The parts every query shares: the filter fragment, the SQL expression for the
+ * end of the window, and the full parameter list. The window ends at now(), or
+ * at a bound timestamp when a single day is selected.
+ */
+function scope(base: unknown[], filters: Filters, endAt: Date | null, alias = '') {
+  const clause = buildFilterClause(filters, base.length + 1, alias);
+  const params = [...base, ...clause.params];
+  if (!endAt) return { sql: clause.sql, end: 'now()', params };
+  params.push(endAt.toISOString());
+  return { sql: clause.sql, end: `$${params.length}::timestamptz`, params };
 }
 
 interface CountsRow {
@@ -39,14 +53,18 @@ interface SummaryRow extends CountsRow {
  * limited to one tenant's slice of one time window. Beyond roughly ten million
  * rows per site this should read from a rollup table instead; the shape of
  * this function is the seam where that swap happens.
+ *
+ * `day` is the start of one 24-hour window (see lib/day.mjs). When set it
+ * replaces the range's window everywhere, and the series becomes hourly.
  */
 export function getStats(
   siteId: string,
   spec: RangeSpec,
-  filters: Filters = {}
+  filters: Filters = {},
+  day: Date | null = null
 ): Promise<StatsResponse> {
-  return statsCache.get(`${siteId}:${spec.key}:${filtersKey(filters)}`, () =>
-    computeStats(siteId, spec, filters)
+  return statsCache.get(`${siteId}:${spec.key}:${day?.toISOString() ?? ''}:${filtersKey(filters)}`, () =>
+    computeStats(siteId, spec, filters, day)
   );
 }
 
@@ -73,19 +91,29 @@ const statsCache = (globalCache.__analyticsStatsCache ??= new TtlCache<StatsResp
 async function computeStats(
   siteId: string,
   spec: RangeSpec,
-  filters: Filters
+  filters: Filters,
+  day: Date | null
 ): Promise<StatsResponse> {
-  const window = intervalFor(spec);
-  const previousWindowStart = intervalFor(spec, 2);
-  const bucket = spec.interval;
+  const hours = day ? DAY_HOURS : spec.hours;
+  const window = intervalFor(hours);
+  const previousWindowStart = intervalFor(hours, 2);
+  const bucket = day ? 'hour' : spec.interval;
+  const endAt = day ? dayEnd(day) : null;
 
   // Every query below is narrowed by the same dashboard filters. Values are
   // bound parameters numbered after each query's own; see lib/filters.mjs.
-  const fSummary = buildFilterClause(filters, 3, 'e.');
-  const fPrevious = buildFilterClause(filters, 4);
-  const fSeries = buildFilterClause(filters, 4, 'e.');
-  const fBreakdown = buildFilterClause(filters, 3);
-  const fRecent = buildFilterClause(filters, 2);
+  const fSummary = scope([siteId, window], filters, endAt, 'e.');
+  const fPrevious = scope([siteId, previousWindowStart, window], filters, endAt);
+  const fSeries = scope([siteId, window, bucket], filters, endAt, 'e.');
+  const fBreakdown = scope([siteId, window], filters, endAt);
+  // The activity feed ignores the range (it is always the latest events), but
+  // a selected day narrows it like everything else.
+  const fRecent = day
+    ? scope([siteId, window], filters, endAt)
+    : scope([siteId], filters, null);
+  const recentWindow = day
+    ? ` AND created_at > ${fRecent.end} - $2::interval AND created_at <= ${fRecent.end}`
+    : '';
 
   const [
     summaryResult,
@@ -107,7 +135,7 @@ async function computeStats(
     // not be confused with pageviews.
     query<SummaryRow>(
       `WITH bounds AS (
-         SELECT now() - $2::interval AS start_at, now() AS end_at
+         SELECT ${fSummary.end} - $2::interval AS start_at, ${fSummary.end} AS end_at
        ),
        per_visitor AS (
          SELECT e.visitor_hash,
@@ -129,7 +157,7 @@ async function computeStats(
              AND e.created_at > b.start_at
              AND e.created_at <= b.end_at${fSummary.sql}
              AND e.event_type = 'custom')                                    AS events`,
-      [siteId, window, ...fSummary.params]
+      fSummary.params
     ),
 
     // --- preceding window, for the delta indicators ------------------------
@@ -140,9 +168,9 @@ async function computeStats(
          0::int                                               AS events
          FROM events
         WHERE site_id = $1
-          AND created_at > now() - $2::interval
-          AND created_at <= now() - $3::interval${fPrevious.sql}`,
-      [siteId, previousWindowStart, window, ...fPrevious.params]
+          AND created_at > ${fPrevious.end} - $2::interval
+          AND created_at <= ${fPrevious.end} - $3::interval${fPrevious.sql}`,
+      fPrevious.params
     ),
 
     // --- timeseries, bucketed by hour or day depending on the range --------
@@ -160,8 +188,8 @@ async function computeStats(
     // trailing word is ignored), which would generate one bucket per second.
     query<{ bucket: Date; pageviews: number; visitors: number }>(
       `WITH b AS (
-         SELECT now() - $2::interval AS start_at,
-                now()                AS end_at,
+         SELECT ${fSeries.end} - $2::interval AS start_at,
+                ${fSeries.end}                AS end_at,
                 ('1 ' || $3)::interval AS step
        ),
        buckets AS (
@@ -178,7 +206,7 @@ async function computeStats(
           AND e.created_at < bk.bucket + ('1 ' || $3)::interval${fSeries.sql}
         GROUP BY bk.bucket
         ORDER BY bk.bucket ASC`,
-      [siteId, window, bucket, ...fSeries.params]
+      fSeries.params
     ),
 
     // --- breakdowns -------------------------------------------------------
@@ -188,77 +216,77 @@ async function computeStats(
       `SELECT path AS label, count(*)::int AS value
          FROM events
         WHERE site_id = $1
-          AND created_at > now() - $2::interval
+          AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}
           AND event_type = 'pageview'${fBreakdown.sql}
         GROUP BY path
         ORDER BY value DESC, label ASC
         LIMIT 10`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     query<{ label: string; value: number }>(
       `SELECT coalesce(referrer_domain, 'Direct') AS label, count(*)::int AS value
          FROM events
         WHERE site_id = $1
-          AND created_at > now() - $2::interval
+          AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}
           AND event_type = 'pageview'${fBreakdown.sql}
         GROUP BY referrer_domain
         ORDER BY value DESC, label ASC
         LIMIT 10`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     query<{ label: string; value: number }>(
       `SELECT country AS label, count(*)::int AS value
          FROM events
         WHERE site_id = $1
-          AND created_at > now() - $2::interval
+          AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}
           AND country IS NOT NULL${fBreakdown.sql}
         GROUP BY country
         ORDER BY value DESC, label ASC
         LIMIT 10`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     query<{ label: string; value: number }>(
       `SELECT coalesce(device, 'Unknown') AS label, count(*)::int AS value
          FROM events
-        WHERE site_id = $1 AND created_at > now() - $2::interval${fBreakdown.sql}
+        WHERE site_id = $1 AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}${fBreakdown.sql}
         GROUP BY device
         ORDER BY value DESC, label ASC`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     query<{ label: string; value: number }>(
       `SELECT coalesce(browser, 'Unknown') AS label, count(*)::int AS value
          FROM events
-        WHERE site_id = $1 AND created_at > now() - $2::interval${fBreakdown.sql}
+        WHERE site_id = $1 AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}${fBreakdown.sql}
         GROUP BY browser
         ORDER BY value DESC, label ASC
         LIMIT 8`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     query<{ label: string; value: number }>(
       `SELECT coalesce(os, 'Unknown') AS label, count(*)::int AS value
          FROM events
-        WHERE site_id = $1 AND created_at > now() - $2::interval${fBreakdown.sql}
+        WHERE site_id = $1 AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}${fBreakdown.sql}
         GROUP BY os
         ORDER BY value DESC, label ASC
         LIMIT 8`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     query<{ label: string; value: number }>(
       `SELECT coalesce(event_name, 'unnamed') AS label, count(*)::int AS value
          FROM events
         WHERE site_id = $1
-          AND created_at > now() - $2::interval
+          AND created_at > ${fBreakdown.end} - $2::interval AND created_at <= ${fBreakdown.end}
           AND event_type = 'custom'${fBreakdown.sql}
         GROUP BY event_name
         ORDER BY value DESC, label ASC
         LIMIT 10`,
-      [siteId, window, ...fBreakdown.params]
+      fBreakdown.params
     ),
 
     // --- goals: same window and filters as everything else ------------------
@@ -270,7 +298,7 @@ async function computeStats(
       created_at: Date;
       conversions: number;
       visitors: number;
-    }>(goalResultsSql(fSummary.sql), [siteId, window, ...fSummary.params]),
+    }>(goalResultsSql(fSummary.sql, fSummary.end), fSummary.params),
 
     query<{
       path: string;
@@ -286,10 +314,10 @@ async function computeStats(
       `SELECT path, referrer_domain, country, device, browser,
               event_type, event_name, is_new_visitor, created_at
          FROM events
-        WHERE site_id = $1${fRecent.sql}
+        WHERE site_id = $1${recentWindow}${fRecent.sql}
         ORDER BY created_at DESC
         LIMIT 12`,
-      [siteId, ...fRecent.params]
+      fRecent.params
     ),
   ]);
 
@@ -302,7 +330,8 @@ async function computeStats(
 
   return {
     range: spec.key,
-    interval: spec.interval,
+    day: day?.toISOString() ?? null,
+    interval: bucket,
     summary: {
       pageviews,
       visitors,

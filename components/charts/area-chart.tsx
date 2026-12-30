@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { cn, formatDate, formatExact } from '@/lib/utils';
 import type { TimeseriesPoint } from '@/lib/types';
@@ -9,6 +10,8 @@ interface AreaChartProps {
   interval: 'hour' | 'day';
   /** Which series to draw. Visitors is only shown for the day granularity. */
   showVisitors?: boolean;
+  /** When set, each point links here (given its bucket start). */
+  hrefFor?: (bucket: string) => string;
   className?: string;
 }
 
@@ -27,7 +30,7 @@ const PADDING = { top: 12, right: 8, bottom: 28, left: 44 };
  * numbers are available as a visually-hidden table so screen readers are not
  * forced to interpret a path.
  */
-export function AreaChart({ data, interval, showVisitors = false, className }: AreaChartProps) {
+export function AreaChart({ data, interval, showVisitors = false, hrefFor, className }: AreaChartProps) {
   // Draw in real pixels. The chart used to render in a fixed 800-unit space and
   // stretch it to the card (preserveAspectRatio="none"), which squashed the axis
   // text whenever the card was not 800px wide. Measuring the container keeps the
@@ -245,6 +248,31 @@ export function AreaChart({ data, interval, showVisitors = false, className }: A
         })}
       </svg>
 
+      {/* Links sit over the plot as HTML: the SVG is one image to assistive
+          technology, so anything inside it could not be reached by keyboard. */}
+      {hrefFor &&
+        series.map((point, index) => {
+          const band = innerWidth / series.length;
+          const left = Math.max(0, x(index) - band / 2);
+          const right = Math.min(width, x(index) + band / 2);
+          return (
+            <Link
+              key={`link-${point.bucket}`}
+              href={hrefFor(point.bucket)}
+              scroll={false}
+              // Each target is a full set of stats queries; load only on click.
+              prefetch={false}
+              aria-label={`Show only ${labelFor(point.bucket)}: ${formatExact(point.pageviews)} pageviews`}
+              className="absolute rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              style={{ left, width: right - left, top: PADDING.top, height: innerHeight }}
+              onMouseEnter={() => setHoverIndex(index)}
+              onMouseLeave={() => setHoverIndex(null)}
+              onFocus={() => setHoverIndex(index)}
+              onBlur={() => setHoverIndex(null)}
+            />
+          );
+        })}
+
       {active && (
         <div
           role="status"
@@ -261,6 +289,7 @@ export function AreaChart({ data, interval, showVisitors = false, className }: A
             {formatExact(active.pageviews)} pageviews
           </div>
           <div className="tabular text-muted-foreground">{formatExact(active.visitors)} visitors</div>
+          {hrefFor && <div className="mt-1 text-primary">Click to see this day</div>}
         </div>
       )}
 

@@ -16,16 +16,24 @@ import { cn } from '@/lib/utils';
  * `useTransition` keeps the current numbers on screen (dimmed) while the next
  * range loads, instead of replacing them with a skeleton.
  */
-export function RangePicker({ className }: { className?: string }) {
+export function RangePicker({
+  className,
+  daySelected = false,
+}: {
+  className?: string;
+  /** A single day is shown, so no range is current; choosing one leaves the day. */
+  daySelected?: boolean;
+}) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const [pending, startTransition] = useTransition();
 
-  const current = resolveRange(searchParams.get('range')).key;
+  const current = daySelected ? null : resolveRange(searchParams.get('range')).key;
 
   function select(range: string) {
     const params = new URLSearchParams(searchParams.toString());
     params.set('range', range);
+    params.delete('day');
     startTransition(() => {
       router.replace(`?${params.toString()}`, { scroll: false });
     });
@@ -65,10 +73,15 @@ export function RangePicker({ className }: { className?: string }) {
       {/* Native select on small screens so the control never wraps. */}
       <div className="sm:hidden">
         <Select
-          value={current}
+          value={current ?? ''}
           onChange={(event) => select(event.target.value)}
           aria-label="Date range"
         >
+          {daySelected && (
+            <option value="" disabled>
+              Selected day
+            </option>
+          )}
           {RANGE_ORDER.map((key) => (
             <option key={key} value={key}>
               {RANGES[key].label}
